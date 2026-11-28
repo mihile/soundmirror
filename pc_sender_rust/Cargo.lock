@@ -3464,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "soundmirror_sender_rust"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "audiopus",
  "eframe",
