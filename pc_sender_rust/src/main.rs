@@ -476,7 +476,12 @@ fn apply_output_volume(pcm: &mut [u8], percent: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_output_volume, encode_flac, send_lossless_frame};
+    use super::{
+        apply_output_volume, convert_to_stereo_i16, encode_flac, send_lossless_frame,
+        send_pcm_packets, CaptureFormat, KSDATAFORMAT_SUBTYPE_PCM, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT,
+    };
+    use windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0;
 
     fn pcm(samples: &[i16]) -> Vec<u8> {
         samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
@@ -486,6 +491,75 @@ mod tests {
         pcm.chunks_exact(2)
             .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
             .collect()
+    }
+
+    #[test]
+    fn extensible_pcm_preserves_the_high_bits_of_each_channel() {
+        for (container_bits, valid_bits, stereo) in [
+            (32, 24, vec![0x00, 0xab, 0x34, 0x12, 0x00, 0xcd, 0xdc, 0xfe]),
+            (32, 16, vec![0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0xdc, 0xfe]),
+            (24, 20, vec![0xa0, 0x34, 0x12, 0xc0, 0xdc, 0xfe]),
+            (24, 24, vec![0xab, 0x34, 0x12, 0xcd, 0xdc, 0xfe]),
+            (16, 16, vec![0x34, 0x12, 0xdc, 0xfe]),
+        ] {
+            let ext = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+                    nChannels: 2,
+                    nBlockAlign: stereo.len() as u16,
+                    wBitsPerSample: container_bits,
+                    cbSize: 22,
+                    ..Default::default()
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: valid_bits },
+                SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+                ..Default::default()
+            };
+            let fmt = unsafe { CaptureFormat::from_wave_format(std::ptr::addr_of!(ext).cast()) };
+            let mut out = Vec::new();
+            convert_to_stereo_i16(&stereo, 1, &fmt, &mut out);
+            assert_eq!(samples(&out), [0x1234, -292], "{valid_bits} in {container_bits}");
+        }
+    }
+
+    #[test]
+    fn mono_float_capture_still_duplicates_each_frame_to_stereo() {
+        let wave = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+            nChannels: 1,
+            nBlockAlign: 4,
+            wBitsPerSample: 32,
+            ..Default::default()
+        };
+        let fmt = unsafe { CaptureFormat::from_wave_format(&wave) };
+        let input = [1.0_f32, -1.0].map(f32::to_le_bytes).concat();
+        let mut out = Vec::new();
+        convert_to_stereo_i16(&input, 2, &fmt, &mut out);
+        assert_eq!(samples(&out), [32767, 32767, -32767, -32767]);
+    }
+
+    #[test]
+    fn pcm_fallback_splits_whole_stereo_frames_at_the_capture_rate() {
+        for rate in [44_100, 96_000] {
+            let frames = rate as usize / 100;
+            let input: Vec<u8> = (0..frames * 4).map(|i| i as u8).collect();
+            let mut restored = Vec::new();
+            let mut seq = u32::MAX;
+            let mut expected_seq = seq;
+            send_pcm_packets(&mut seq, rate, &input, &mut Vec::new(), |packet| {
+                assert!(packet.len() <= 1400);
+                assert_eq!(packet[4], 0);
+                assert_eq!(&packet[5..9], &expected_seq.to_be_bytes());
+                assert_eq!(&packet[9..13], &rate.to_be_bytes());
+                assert_eq!(packet[13], 2);
+                let frames = u16::from_be_bytes(packet[14..16].try_into().unwrap());
+                assert_eq!(packet.len() - 28, usize::from(frames) * 4);
+                restored.extend_from_slice(&packet[28..]);
+                expected_seq = expected_seq.wrapping_add(1);
+            });
+            assert_eq!(seq, expected_seq);
+            assert_eq!(restored, input);
+        }
     }
 
     #[test]
@@ -563,71 +637,62 @@ mod tests {
     }
 }
 
-fn convert_to_stereo_i16(data: &[u8], frames: u32, fmt: &WAVEFORMATEX, out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(frames as usize * 4);
-    let channels = fmt.nChannels;
-    let mut bits = fmt.wBitsPerSample;
-    let mut tag = fmt.wFormatTag;
-    
-    if tag == WAVE_FORMAT_EXTENSIBLE {
-        let ext = fmt as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE;
-        unsafe {
-            let sub_format = (*ext).SubFormat;
+struct CaptureFormat {
+    tag: u16,
+    channels: u16,
+    block_align: usize,
+    bytes_per_sample: usize,
+}
+
+impl CaptureFormat {
+    // The pointer from IAudioClient::GetMixFormat points to the full variable-length
+    // descriptor, including the extension when cbSize says it is present.
+    unsafe fn from_wave_format(ptr: *const WAVEFORMATEX) -> Self {
+        let fmt = unsafe { *ptr };
+        let mut tag = fmt.wFormatTag;
+        let extension_size = std::mem::size_of::<WAVEFORMATEXTENSIBLE>()
+            - std::mem::size_of::<WAVEFORMATEX>();
+        if tag == WAVE_FORMAT_EXTENSIBLE && usize::from(fmt.cbSize) >= extension_size {
+            let sub_format = unsafe { (*ptr.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat };
             if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
                 tag = WAVE_FORMAT_IEEE_FLOAT;
             } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
                 tag = WAVE_FORMAT_PCM;
             }
-            if (*ext).Samples.wValidBitsPerSample > 0 {
-                bits = (*ext).Samples.wValidBitsPerSample;
-            }
+        }
+        Self {
+            tag,
+            channels: fmt.nChannels,
+            block_align: usize::from(fmt.nBlockAlign),
+            bytes_per_sample: usize::from(fmt.wBitsPerSample) / 8,
         }
     }
-    
-    let block_align = fmt.nBlockAlign as usize;
-    let bits_per_sample = fmt.wBitsPerSample as usize;
-    let bytes_per_sample = bits_per_sample / 8;
-    
-    for frame in 0..frames as usize {
-        let mut left = 0i16;
-        let mut right = 0i16;
-        
-        for ch in 0..2 {
-            let src_ch = if channels == 1 { 0 } else { ch };
-            let offset = frame * block_align + src_ch * bytes_per_sample;
-            if offset + bytes_per_sample > data.len() {
-                break;
-            }
-            let p = &data[offset..offset + bytes_per_sample];
-            
-            let sample = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
-                let f = f32::from_le_bytes(p.try_into().unwrap_or([0; 4]));
-                clamp_i16(f * 32767.0)
-            } else if tag == WAVE_FORMAT_PCM && bits == 16 {
-                i16::from_le_bytes(p.try_into().unwrap_or([0; 2]))
-            } else if tag == WAVE_FORMAT_PCM && bits == 24 {
-                let mut v = (p[0] as i32) | ((p[1] as i32) << 8) | ((p[2] as i32) << 16);
-                if (v & 0x800000) != 0 {
-                    v |= !0xFFFFFF;
-                }
-                (v >> 8) as i16
-            } else if tag == WAVE_FORMAT_PCM && bits == 32 {
-                let v = i32::from_le_bytes(p.try_into().unwrap_or([0; 4]));
-                (v >> 16) as i16
-            } else {
-                0
-            };
-            
-            if ch == 0 {
-                left = sample;
-            } else {
-                right = sample;
-            }
+
+    fn sample_i16(&self, bytes: &[u8]) -> i16 {
+        match (self.tag, bytes) {
+            // PCM valid bits are left-aligned in their container. The two most
+            // significant bytes give PCM16 for packed and padded samples alike.
+            (WAVE_FORMAT_PCM, [lo, hi] | [_, lo, hi] | [_, _, lo, hi]) =>
+                i16::from_le_bytes([*lo, *hi]),
+            (WAVE_FORMAT_PCM, [value]) => (i16::from(*value) - 128) << 8,
+            (WAVE_FORMAT_IEEE_FLOAT, [a, b, c, d]) =>
+                clamp_i16(f32::from_le_bytes([*a, *b, *c, *d]) * 32767.0),
+            _ => 0,
         }
-        
-        out.extend_from_slice(&left.to_le_bytes());
-        out.extend_from_slice(&right.to_le_bytes());
+    }
+}
+
+fn convert_to_stereo_i16(data: &[u8], frames: u32, fmt: &CaptureFormat, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(frames as usize * 4);
+    for frame in 0..frames as usize {
+        for ch in 0..2 {
+            let src_ch = if fmt.channels == 1 { 0 } else { ch };
+            let offset = frame * fmt.block_align + src_ch * fmt.bytes_per_sample;
+            let sample = data.get(offset..offset + fmt.bytes_per_sample)
+                .map_or(0, |bytes| fmt.sample_i16(bytes));
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
     }
 }
 
@@ -761,6 +826,20 @@ fn build_packet(seq: u32, sample_rate: u32, frames: u16, codec: u8, payload: &[u
     packet.extend_from_slice(payload);
 }
 
+fn send_pcm_packets(
+    seq: &mut u32,
+    sample_rate: u32,
+    pcm: &[u8],
+    packet: &mut Vec<u8>,
+    mut send: impl FnMut(&[u8]),
+) {
+    for chunk in pcm.chunks(320 * 4) {
+        build_packet(*seq, sample_rate, (chunk.len() / 4) as u16, 0, chunk, packet);
+        send(packet);
+        *seq = seq.wrapping_add(1);
+    }
+}
+
 // Keep each UDP payload comfortably below a normal 1500-byte LAN MTU. Dense
 // audio can make a 10 ms FLAC block larger than the MTU. Lossless PCM chunks
 // avoid fragmentation without codec negotiation or dropping any samples.
@@ -778,13 +857,9 @@ fn send_lossless_frame(
         send(packet);
         *seq = seq.wrapping_add(1);
     } else {
-        for chunk in frame.chunks(320 * 2) {
-            pcm.clear();
-            pcm.extend(chunk.iter().flat_map(|sample| sample.to_le_bytes()));
-            build_packet(*seq, sample_rate, (chunk.len() / 2) as u16, 0, pcm, packet);
-            send(packet);
-            *seq = seq.wrapping_add(1);
-        }
+        pcm.clear();
+        pcm.extend(frame.iter().flat_map(|sample| sample.to_le_bytes()));
+        send_pcm_packets(seq, sample_rate, pcm, packet, send);
     }
 }
 
@@ -1009,6 +1084,7 @@ fn run_audio(client_seqs: &mut HashMap<SocketAddrV4, u32>) -> Result<(), Box<dyn
     
     let mix_format_ptr = unsafe { audio_client.GetMixFormat()? };
     let mix_format = unsafe { &*mix_format_ptr };
+    let capture_format = unsafe { CaptureFormat::from_wave_format(mix_format_ptr) };
     
     let sample_rate = mix_format.nSamplesPerSec;
     set_active_device_info(device_name.clone(), sample_rate);
@@ -1138,7 +1214,7 @@ fn run_audio(client_seqs: &mut HashMap<SocketAddrV4, u32>) -> Result<(), Box<dyn
                         } else {
                             let data_len = frames as usize * mix_format.nBlockAlign as usize;
                             let raw_slice = std::slice::from_raw_parts(data_ptr, data_len);
-                            convert_to_stereo_i16(raw_slice, frames, mix_format, &mut pcm_data);
+                            convert_to_stereo_i16(raw_slice, frames, &capture_format, &mut pcm_data);
                         }
 
                         // Apply one shared gain stage before codec-specific work so
@@ -1171,12 +1247,8 @@ fn run_audio(client_seqs: &mut HashMap<SocketAddrV4, u32>) -> Result<(), Box<dyn
                     // Split raw PCM into datagrams below the Ethernet MTU.
                     for client in clients.iter().filter(|c| c.codec == 0) {
                         let seq = client_seqs.entry(client.addr).or_insert(0);
-                        for chunk in pcm_data.chunks(320 * 4) {
-                            let frames = (chunk.len() / 4) as u16;
-                            build_packet(*seq, sample_rate, frames, 0, chunk, &mut packet_scratch);
-                            let _ = out_socket.send_to(&packet_scratch, client.addr);
-                            *seq = seq.wrapping_add(1);
-                        }
+                        send_pcm_packets(seq, sample_rate, &pcm_data, &mut packet_scratch,
+                            |packet| { let _ = out_socket.send_to(packet, client.addr); });
                     }
 
                     // Opus clients: accumulate into fixed 10 ms frames, encode, send.
@@ -1216,9 +1288,8 @@ fn run_audio(client_seqs: &mut HashMap<SocketAddrV4, u32>) -> Result<(), Box<dyn
                                 }
                                 None => {
                                     // Capture rate not supported by Opus — fall back to PCM16.
-                                    build_packet(*client_seq, sample_rate, frames as u16, 0, &pcm_data, &mut packet_scratch);
-                                    let _ = out_socket.send_to(&packet_scratch, client.addr);
-                                    *client_seq = client_seq.wrapping_add(1);
+                                    send_pcm_packets(client_seq, sample_rate, &pcm_data, &mut packet_scratch,
+                                        |packet| { let _ = out_socket.send_to(packet, client.addr); });
                                 }
                             }
                         }

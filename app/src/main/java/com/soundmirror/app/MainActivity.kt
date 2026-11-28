@@ -90,16 +90,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -333,23 +338,20 @@ class DiscoveryManager(context: Context, private val scope: CoroutineScope) {
 
 class AudioStreamClient(private val context: Context, private val scope: CoroutineScope) {
     private var job: Job? = null
+    private val sessionMutex = Mutex()
     // Every connect/disconnect invalidates older session finalizers. Without this,
     // a quick double tap can let the cancelled session publish disconnected after
     // the replacement session is already running, which also drops our service locks.
     private val sessionGeneration = AtomicLong(0L)
-    @Volatile private var settings = StreamSettings()
+    private val settingsFlow = MutableStateFlow(StreamSettings())
+    private val settings get() = settingsFlow.value
     private val _stats = MutableStateFlow(StreamStats())
     val stats: StateFlow<StreamStats> = _stats.asStateFlow()
     private val _audioLevel = MutableStateFlow(0f)
     val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
     private var reusableShorts = ShortArray(65535)
-    private var upsampleShorts = ShortArray(0)
     private var decodedSampleCount = 0
     private var lastPartialWriteLogMs = 0L
-    @Volatile private var rttMs = -1L
-    // Last time the control channel (SM_PING/PONG) confirmed the PC is reachable.
-    // Lets us tell "PC is silent" apart from "connection lost".
-    @Volatile private var lastPongMs = 0L
     // Deep buffer is driven purely by the user's toggle (or battery mode), applied
     // immediately — no screen-state coupling.
     private fun deepBufferMode(): Boolean = settings.deepBufferActive
@@ -372,7 +374,9 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
             } catch (_: Throwable) {}
             r.run()
         }, "sm-playout")
-    }.asCoroutineDispatcher()
+    }.asCoroutineDispatcher().also { dispatcher ->
+        scope.coroutineContext[Job]?.invokeOnCompletion { dispatcher.close() }
+    }
 
     // Reusable packet pool: avoids per-packet ByteArray and object allocation at 100-200 Hz,
     // drastically reducing ART GC churn and battery usage while preserving zero latency.
@@ -423,34 +427,14 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
     }
 
     fun updateSettings(next: StreamSettings) {
-        val prevCodec = settings.codec
-        val opusBitrateChanged = settings.opusBitrateKbps != next.opusBitrateKbps
-        settings = next
-        if (_stats.value.connected &&
-            (prevCodec != next.codec || (next.codec == AudioCodec.Opus && opusBitrateChanged))
-        ) {
-            val deviceIp = _stats.value.deviceIp
-            val deviceName = _stats.value.deviceName
-            if (deviceIp.isNotEmpty()) {
-                scope.launch(Dispatchers.IO) {
-                    val device = DiscoveredDevice(
-                        name = deviceName,
-                        ip = deviceIp,
-                        controlPort = CONTROL_PORT,
-                        sampleRate = SAMPLE_RATE,
-                        channels = CHANNELS,
-                        lastSeenMs = System.currentTimeMillis()
-                    )
-                    announceConnect(device)
-                }
-            }
-        }
+        settingsFlow.value = next
     }
 
+    @Synchronized
     fun connect(device: DiscoveredDevice, initialSettings: StreamSettings) {
-        settings = initialSettings
-        val previous = job
         val session = sessionGeneration.incrementAndGet()
+        job?.cancel()
+        settingsFlow.value = initialSettings
         _stats.value = StreamStats(
             connected = true,
             deviceName = device.name,
@@ -461,73 +445,68 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
             latencyLabel = "",
         )
         _audioLevel.value = 0f
-        // Cancel the previous session BEFORE scheduling the new one: both sessions run
-        // on the single playout thread, so if the new body were the one to deliver the
-        // cancel, the old loop would never yield the thread and we'd deadlock.
-        previous?.cancel()
         job = scope.launch(playoutDispatcher) {
-            // Make sure any previous session has fully released the audio socket
-            // before we rebind it — otherwise a quick reconnect hits EADDRINUSE.
-            try { previous?.join() } catch (_: Exception) {}
-            if (sessionGeneration.get() != session) return@launch
-            var socket: DatagramSocket? = null
-            var track: AudioTrack? = null
-            try {
-                socket = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(AUDIO_PORT))
-                    soTimeout = AUDIO_SOCKET_TIMEOUT_MS
-                    receiveBufferSize = 1024 * 1024
-                }
-                val streamSettings = settings
-                track = createAudioTrack(device.sampleRate, device.channels, streamSettings)
-                receiveAudio(socket, track, device, streamSettings.requestLowLatency)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Never crash the app on a connect/bind failure — just reset state.
-                Log.w("SoundMirror", "connect failed", e)
-            } finally {
-                // Tell the sender to remove this client immediately. A replacement
-                // connection waits for this job to finish, so DISCONNECT cannot race
-                // behind its new CONNECT announcement.
-                runCatching { announceDisconnect(device) }
-                runCatching { track?.stop() }
-                runCatching { track?.release() }
-                runCatching { socket?.close() }
-                opusDecoder?.close()
-                opusDecoder = null
-                releaseFlac()
-                if (sessionGeneration.get() == session) {
-                    _audioLevel.value = 0f
-                    _stats.value = StreamStats()
-                }
+            // A cancelled intermediate connect may never have started. Serialize
+            // against the session actually holding the socket and decoders.
+            sessionMutex.withLock {
+                if (sessionGeneration.get() == session) runSession(device, session)
             }
         }
     }
 
+    private suspend fun runSession(device: DiscoveredDevice, session: Long) {
+        try {
+            DatagramSocket(null).use { socket ->
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress(AUDIO_PORT))
+                socket.soTimeout = AUDIO_SOCKET_TIMEOUT_MS
+                socket.receiveBufferSize = 1024 * 1024
+                PlaybackSession(device, settings.requestLowLatency, session).receiveAudio(socket)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("SoundMirror", "connect failed", e)
+        } finally {
+            runCatching { announceDisconnect(device) }
+            releaseFlac()
+            publishForSession(session) {
+                _audioLevel.value = 0f
+                _stats.value = StreamStats()
+            }
+        }
+    }
+
+    // A blocking AudioTrack.write can finish after disconnect() has returned.
+    // Check and publish under the same lock as the foreground session change.
+    private inline fun publishForSession(session: Long, update: () -> Unit) {
+        synchronized(this) {
+            if (sessionGeneration.get() == session) update()
+        }
+    }
+
+    @Synchronized
     fun disconnect() {
         sessionGeneration.incrementAndGet()
         job?.cancel()
-        // Retain the cancelled Job reference until the next connect so it can join
-        // the finalizer (which sends SM_DISCONNECT) before announcing a new session.
+        job = null
         _audioLevel.value = 0f
         _stats.value = StreamStats()
     }
 
-    private fun createAudioTrack(sampleRate: Int, channels: Int, streamSettings: StreamSettings): AudioTrack {
-        val mask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val bytesPerFrame = channels.coerceAtLeast(1) * 2
+    private fun createAudioTrack(sampleRate: Int, lowLatency: Boolean): AudioTrack {
+        val mask = AudioFormat.CHANNEL_OUT_STEREO
+        val bytesPerFrame = CHANNELS * 2
         val minBufferResult = AudioTrack.getMinBufferSize(
             sampleRate,
             mask,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        require(minBufferResult > 0) { "AudioTrack rejected $sampleRate Hz / $channels ch" }
+        require(minBufferResult > 0) { "AudioTrack rejected $sampleRate Hz / $CHANNELS ch" }
         val minBuffer = minBufferResult.coerceAtLeast(bytesPerFrame)
         // Preserve capacity for devices that need a larger buffer. The playout loop
         // limits the active size separately so this allocation does not add delay.
-        val multiplier = if (streamSettings.requestLowLatency) 2 else 3
+        val multiplier = if (lowLatency) 2 else 3
         val bufferBytes = (minBuffer * multiplier).coerceAtLeast(minBuffer)
         return AudioTrack.Builder()
             .setAudioAttributes(
@@ -545,7 +524,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(
-                if (streamSettings.requestLowLatency) {
+                if (lowLatency) {
                     AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
                 } else {
                     AudioTrack.PERFORMANCE_MODE_NONE
@@ -557,12 +536,12 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
 
     private fun announceConnect(
         device: DiscoveredDevice,
-        repeatCount: Int = 3,
-        existingSocket: DatagramSocket? = null,
+        socket: DatagramSocket,
         recoverAudio: Boolean = false,
     ) {
+        val requested = settings
         val recoveryField = if (recoverAudio) ""","recoverAudio":true""" else ""
-        val payload = """SM_CONNECT {"audioPort":$AUDIO_PORT,"quality":"Custom_${settings.prebufferPackets}","codec":"${settings.codec.wireName}","opusBitrate":${settings.opusBitrateKbps}$recoveryField}"""
+        val payload = """SM_CONNECT {"audioPort":$AUDIO_PORT,"quality":"Custom_${requested.prebufferPackets}","codec":"${requested.codec.wireName}","opusBitrate":${requested.opusBitrateKbps}$recoveryField}"""
             .toByteArray(Charsets.UTF_8)
         val packet = DatagramPacket(
             payload,
@@ -570,23 +549,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
             InetAddress.getByName(device.ip),
             device.controlPort,
         )
-        if (existingSocket != null) {
-            repeat(repeatCount) {
-                existingSocket.send(packet)
-                if (repeatCount > 1) {
-                    Thread.sleep(80)
-                }
-            }
-        } else {
-            DatagramSocket().use { socket ->
-                repeat(repeatCount) {
-                    socket.send(packet)
-                    if (repeatCount > 1) {
-                        Thread.sleep(80)
-                    }
-                }
-            }
-        }
+        socket.send(packet)
     }
 
     private fun announceDisconnect(device: DiscoveredDevice) {
@@ -604,91 +567,39 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
         }
     }
 
-    private suspend fun receiveAudio(
-        socket: DatagramSocket,
-        track: AudioTrack,
-        device: DiscoveredDevice,
-        lowLatency: Boolean,
+    private inner class PlaybackSession(
+        private val device: DiscoveredDevice,
+        private val lowLatency: Boolean,
+        private val session: Long,
     ) {
-        val senderAddress = InetAddress.getByName(device.ip)
-        lastPongMs = android.os.SystemClock.elapsedRealtime()
-        rttMs = -1L
-        val queue = TimedAudioQueue<AudioPacket>(compareBy { it.seq }) {
+        @Volatile private var rttMs = -1L
+        // Last time the control channel (SM_PING/PONG) confirmed the PC is reachable.
+        // Lets us tell "PC is silent" apart from "connection lost".
+        @Volatile private var lastPongMs = android.os.SystemClock.elapsedRealtime()
+        private val queue = TimedAudioQueue<AudioPacket>(compareBy { it.seq }) {
             PacketBufferTiming.durationNs(it.frames, it.sampleRate)
         }
-        var expectedSeq: Long? = null
-        var lastPlayedSendNs = 0L
-        var received = 0L
-        var lost = 0L
-        var lastArrivalNs: Long? = null
-        var jitterEstimateMs = 0.0
-        var liveBitrateLabel = "측정 중"
-        val receivedPayloadBytes = AtomicLong(0L)
-        val bitrateSamples = ArrayDeque<Pair<Long, Long>>()
-        var lastBitrateUpdateMs = 0L
-        var totalFramesWritten = 0L
-        var isBuffering = true
-        val latencyMeter = PlaybackLatencyMeter(device.sampleRate)
-        val outputTimestamp = AudioTimestamp()
-        var measurementRouteId: Int? = null
-        var measurementRouteLabel = "출력 확인 중"
-        var measurementUnderruns = -1
-        var lastLatencyLogNs = 0L
-        fun refreshOutputRoute(): Int? {
-            val route = runCatching { track.routedDevice }.getOrNull()
-            val label = outputRouteLabel(route?.type)
-            if (route?.id != measurementRouteId || label != measurementRouteLabel) {
-                measurementRouteId = route?.id
-                measurementRouteLabel = label
-                latencyMeter.reset()
-                // Route identity is live state, not a numeric sampling preference.
-                // Don't put an old Bluetooth offset beside a new speaker or DAC.
-                _stats.value = _stats.value.copy(outputRouteLabel = label,
-                    deviceExtraMs = null, latencyLabel = "")
-            }
-            return route?.id
-        }
-        var lastStatsSampleMs = 0L
-        var lastAudioLevelUpdateMs = 0L
-        var lastMaintenanceMs = 0L
-        var lastTrimMs = 0L
-        // Set after the initial jitter prebuffer is ready. AudioTrack can report a
-        // startup underrun before the first write; that is not evidence to grow.
-        var lastUnderrunCount = -1
-        // Prime one decoded packet into AudioTrack before play/resume. Starting an
-        // empty track creates an artificial underrun that would make the adaptive
-        // low-latency buffer grow even on an otherwise healthy connection.
-        var resumeTrackAfterWrite = false
-        // getMinBufferSize() sizes the allocation. The live write limit can be
-        // smaller, even when a Bluetooth route advertises a large allocation.
-        val targetBufferMs = if (lowLatency) LOW_LATENCY_OUTPUT_BUFFER_MS else NORMAL_OUTPUT_BUFFER_MS
-        val targetBufferFrames = (device.sampleRate * targetBufferMs / 1000).coerceAtLeast(1)
-        var trackBufferCapacity = track.bufferCapacityInFrames.coerceAtLeast(1)
-        fun applyOutputBufferTarget(): Int {
-            val requested = targetBufferFrames.coerceAtMost(trackBufferCapacity)
-            val applied = runCatching { track.setBufferSizeInFrames(requested) }
-                .getOrNull()?.takeIf { it > 0 } ?: track.bufferSizeInFrames
-            Log.d("SoundMirrorPerf", "AudioTrack buffer=$applied/$trackBufferCapacity frames (target=${targetBufferMs}ms)")
-            return applied
-        }
-        var activeTrackBufferFrames = applyOutputBufferTarget()
-        var bufferFloorFrames = activeTrackBufferFrames
-        var bufferRouteId: Int? = null
-        var lastBufferChangeMs = android.os.SystemClock.elapsedRealtime()
-        var lastUnstableMs = lastBufferChangeMs
-        var shrinkPreviousFrames = 0
-        var excessDelaySinceMs = 0L
-        val networkBufferPolicy = NetworkBufferPolicy()
-        val maxReceiveGapNs = AtomicLong(0L)
-        val maxSenderGapNs = AtomicLong(0L)
-        val maxDeliveryStallNs = AtomicLong(0L)
-        val receiveSequenceSkips = AtomicLong(0L)
-        var latePackets = 0L
-        var missingPackets = 0L
-        var reorderedPackets = 0L
-        var lastTimingLogMs = lastBufferChangeMs
+        private var expectedSeq: Long? = null
+        private var lastPlayedSendNs = 0L
+        private var received = 0L
+        private var lost = 0L
+        private var lastArrivalNs: Long? = null
+        private var jitterEstimateMs = 0.0
+        private var liveBitrateLabel = "측정 중"
+        private val receivedPayloadBytes = AtomicLong(0L)
+        private val bitrateSamples = ArrayDeque<Pair<Long, Long>>()
+        private var lastBitrateUpdateMs = 0L
+        private val networkBufferPolicy = NetworkBufferPolicy()
+        private val maxReceiveGapNs = AtomicLong(0L)
+        private val maxSenderGapNs = AtomicLong(0L)
+        private val maxDeliveryStallNs = AtomicLong(0L)
+        private val receiveSequenceSkips = AtomicLong(0L)
+        private var latePackets = 0L
+        private var missingPackets = 0L
+        private var reorderedPackets = 0L
+        private var lastTimingLogMs = android.os.SystemClock.elapsedRealtime()
 
-        val packetChannel = Channel<AudioPacket>(
+        private val packetChannel = Channel<AudioPacket>(
             // Keep the socket pump ahead of the playout queue during Wi-Fi bursts.
             // Deep mode needs roughly 200 packets at 10 ms, so the old 24-packet
             // channel could overflow before the actual jitter buffer saw the data.
@@ -697,7 +608,44 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
             onUndeliveredElement = { recyclePacket(it) },
         )
 
-        val pingJob = scope.launch(Dispatchers.IO) {
+        suspend fun receiveAudio(socket: DatagramSocket) = coroutineScope {
+            val senderAddress = InetAddress.getByName(device.ip)
+            val pingJob = launch(Dispatchers.IO) { measureRoundTripTime(senderAddress) }
+            val receiveJob = launch(Dispatchers.IO) { receivePackets(socket, senderAddress) }
+            val keepAliveJob = launch(Dispatchers.IO) { keepClientRegistered() }
+
+            try {
+                // A direct connection has no beacon. The packet rate is also the
+                // current rate after Windows switches its default playback device.
+                val first = packetChannel.receiveCatching().getOrNull() ?: return@coroutineScope
+                queue.add(first)
+                var sampleRate = first.sampleRate
+                while (isActive) {
+                    val track = createAudioTrack(sampleRate, lowLatency)
+                    try {
+                        sampleRate = playAtRate(track, sampleRate) ?: break
+                    } finally {
+                        runCatching { track.stop() }
+                        runCatching { track.release() }
+                        opusDecoder?.close()
+                        opusDecoder = null
+                    }
+                }
+            } finally {
+                // Cancel first so a racing receiver cannot refill the channel after
+                // cleanup. Buffered packets return via onUndeliveredElement.
+                packetChannel.cancel()
+                receiveJob.cancel()
+                socket.close()
+                keepAliveJob.cancel()
+                pingJob.cancel()
+                while (queue.isNotEmpty()) {
+                    recyclePacket(queue.poll())
+                }
+            }
+        }
+
+        private suspend fun measureRoundTripTime(senderAddress: InetAddress) {
             try {
                 DatagramSocket().use { socket ->
                     // Control replies must come from this session's PC and port.
@@ -734,7 +682,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
             } catch (_: Exception) {}
         }
 
-        val receiveJob = scope.launch(Dispatchers.IO) {
+        private suspend fun receivePackets(socket: DatagramSocket, senderAddress: InetAddress) {
             // Socket→channel pump feeds the audio pipeline; run it at audio priority so
             // a busy IO pool can't delay packet intake. The loop blocks in receive() and
             // never suspends, so it stays on this thread; priority is restored on exit
@@ -745,154 +693,216 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
             } catch (_: Throwable) {}
             try {
-            val recvBuffer = ByteArray(65535)
-            val packet = DatagramPacket(recvBuffer, recvBuffer.size)
-            var timeoutCount = 0
-            var audioTimeouts = 0
-            var nextAudioRecoveryMs = 0L
-            var reconnectNotified = false
-            var previousReceiveNs = 0L
-            var previousSendNs = 0L
-            var previousSequence = 0L
-            while (currentCoroutineContext().isActive) {
-                try {
-                    packet.setData(recvBuffer, 0, recvBuffer.size)
-                    socket.receive(packet)
-                    // Sender audio ports are ephemeral, so filter by the selected
-                    // PC's address rather than connecting this UDP socket to a port.
-                    if (packet.address != senderAddress) continue
-                    val parsed = parseAudioPacket(packet.data, packet.length) ?: continue
-                    if (previousReceiveNs != 0L) {
-                        val receiveGapNs = parsed.recvNs - previousReceiveNs
-                        recordMax(maxReceiveGapNs, receiveGapNs)
-                        if (parsed.seq == ((previousSequence + 1L) and 0xFFFF_FFFFL)) {
-                            val senderGapNs = parsed.sendTimeNs - previousSendNs
-                            recordMax(maxSenderGapNs, senderGapNs)
-                            // Consecutive packets sent steadily but received late
-                            // distinguish a delivery stall from a pause at the PC.
-                            val stallNs = receiveGapNs - senderGapNs
-                            if (senderGapNs in 0L..40_000_000L && stallNs >= 35_000_000L) {
-                                recordMax(maxDeliveryStallNs, stallNs)
-                            }
-                        } else if (parsed.seq > previousSequence + 1L) {
-                            receiveSequenceSkips.addAndGet(parsed.seq - previousSequence - 1L)
-                        }
-                    }
-                    previousReceiveNs = parsed.recvNs
-                    previousSendNs = parsed.sendTimeNs
-                    previousSequence = parsed.seq
-                    audioTimeouts = 0
-                    if (timeoutCount > 0) {
-                        timeoutCount = 0
-                        reconnectNotified = false
-                    }
-                    receivedPayloadBytes.addAndGet(parsed.payloadSize.toLong())
-                    // Failed trySend retains ownership; the channel only recycles
-                    // packets it accepted (including overflow and cancellation).
-                    if (packetChannel.trySend(parsed).isFailure) {
-                        recyclePacket(parsed)
-                    }
-                } catch (_: SocketTimeoutException) {
-                    // A live control channel can coexist with a stalled audio UDP
-                    // flow. Ask the sender to refresh it after consecutive misses.
-                    // Background pings are 4 s apart, plus up to 1 s response wait.
-                    // Keep enough grace for two missed checks even if the UI just
-                    // became visible; wall-clock adjustments must not expire it.
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    val controlAlive = now - lastPongMs < 15000
-                    audioTimeouts = (audioTimeouts + 1).coerceAtMost(AUDIO_RECOVERY_TIMEOUTS)
-                    val recoverAudio = controlAlive &&
-                        audioTimeouts == AUDIO_RECOVERY_TIMEOUTS && now >= nextAudioRecoveryMs
-                    if (controlAlive) {
-                        timeoutCount = 0
-                        reconnectNotified = false
-                    } else {
-                        timeoutCount++
-                        if (timeoutCount >= MAX_RECONNECT_TIMEOUTS) {
-                            scope.launch(Dispatchers.Main) {
-                                android.widget.Toast.makeText(context, "PC와 연결이 끊어졌습니다.", android.widget.Toast.LENGTH_SHORT).show()
-                            }
-                            disconnect()
-                            break
-                        }
-                        if (!reconnectNotified) {
-                            reconnectNotified = true
-                            scope.launch(Dispatchers.Main) {
-                                android.widget.Toast.makeText(context, "연결이 불안정합니다. 재연결 시도 중…", android.widget.Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
+                val recvBuffer = ByteArray(65535)
+                val packet = DatagramPacket(recvBuffer, recvBuffer.size)
+                var timeoutCount = 0
+                var audioTimeouts = 0
+                var nextAudioRecoveryMs = 0L
+                var reconnectNotified = false
+                var previousReceiveNs = 0L
+                var previousSendNs = 0L
+                var previousSequence = 0L
+                while (currentCoroutineContext().isActive) {
                     try {
-                        announceConnect(device, 1, recoverAudio = recoverAudio)
-                        if (recoverAudio) nextAudioRecoveryMs = now + AUDIO_RECOVERY_INTERVAL_MS
-                    } catch (_: java.io.IOException) {
-                        // The network can disappear between receive and re-announce.
-                        // Keep the receive job alive so it can retry.
+                        packet.setData(recvBuffer, 0, recvBuffer.size)
+                        socket.receive(packet)
+                        // Sender audio ports are ephemeral, so filter by the selected
+                        // PC's address rather than connecting this UDP socket to a port.
+                        if (packet.address != senderAddress) continue
+                        val parsed = parseAudioPacket(packet.data, packet.length) ?: continue
+                        if (previousReceiveNs != 0L) {
+                            val receiveGapNs = parsed.recvNs - previousReceiveNs
+                            recordMax(maxReceiveGapNs, receiveGapNs)
+                            if (parsed.seq == ((previousSequence + 1L) and 0xFFFF_FFFFL)) {
+                                val senderGapNs = parsed.sendTimeNs - previousSendNs
+                                recordMax(maxSenderGapNs, senderGapNs)
+                                // Consecutive packets sent steadily but received late
+                                // distinguish a delivery stall from a pause at the PC.
+                                val stallNs = receiveGapNs - senderGapNs
+                                if (senderGapNs in 0L..40_000_000L && stallNs >= 35_000_000L) {
+                                    recordMax(maxDeliveryStallNs, stallNs)
+                                }
+                            } else if (parsed.seq > previousSequence + 1L) {
+                                receiveSequenceSkips.addAndGet(parsed.seq - previousSequence - 1L)
+                            }
+                        }
+                        previousReceiveNs = parsed.recvNs
+                        previousSendNs = parsed.sendTimeNs
+                        previousSequence = parsed.seq
+                        audioTimeouts = 0
+                        if (timeoutCount > 0) {
+                            timeoutCount = 0
+                            reconnectNotified = false
+                        }
+                        receivedPayloadBytes.addAndGet(parsed.payloadSize.toLong())
+                        // Failed trySend retains ownership; the channel only recycles
+                        // packets it accepted (including overflow and cancellation).
+                        if (packetChannel.trySend(parsed).isFailure) {
+                            recyclePacket(parsed)
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        // A live control channel can coexist with a stalled audio UDP
+                        // flow. Ask the sender to refresh it after consecutive misses.
+                        // Background pings are 4 s apart, plus up to 1 s response wait.
+                        // Keep enough grace for two missed checks even if the UI just
+                        // became visible; wall-clock adjustments must not expire it.
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val controlAlive = now - lastPongMs < 15000
+                        audioTimeouts = (audioTimeouts + 1).coerceAtMost(AUDIO_RECOVERY_TIMEOUTS)
+                        val recoverAudio = controlAlive &&
+                            audioTimeouts == AUDIO_RECOVERY_TIMEOUTS && now >= nextAudioRecoveryMs
+                        if (controlAlive) {
+                            timeoutCount = 0
+                            reconnectNotified = false
+                        } else {
+                            timeoutCount++
+                            if (timeoutCount >= MAX_RECONNECT_TIMEOUTS) {
+                                scope.launch(Dispatchers.Main) {
+                                    android.widget.Toast.makeText(context, "PC와 연결이 끊어졌습니다.", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                                break
+                            }
+                            if (!reconnectNotified) {
+                                reconnectNotified = true
+                                scope.launch(Dispatchers.Main) {
+                                    android.widget.Toast.makeText(context, "연결이 불안정합니다. 재연결 시도 중…", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                        try {
+                            DatagramSocket().use { control -> announceConnect(device, control, recoverAudio) }
+                            if (recoverAudio) nextAudioRecoveryMs = now + AUDIO_RECOVERY_INTERVAL_MS
+                        } catch (_: java.io.IOException) {
+                            // The network can disappear between receive and re-announce.
+                            // Keep the receive job alive so it can retry.
+                        }
+                    } catch (_: Exception) {
+                        break
                     }
-                } catch (_: Exception) {
-                    break
                 }
-            }
             } finally {
+                packetChannel.close()
                 try { android.os.Process.setThreadPriority(rxTid, rxPrevPrio) } catch (_: Throwable) {}
             }
         }
 
-        val keepAliveJob = scope.launch(Dispatchers.IO) {
+        private suspend fun keepClientRegistered() {
             try {
                 DatagramSocket().use { keepAliveSocket ->
-                    // The receiver and AudioTrack are ready before requesting audio.
-                    // Retry on this IO job, never sleep on the playout thread.
-                    repeat(3) {
-                        if (!currentCoroutineContext().isActive) return@launch
-                        announceConnect(device, 1, keepAliveSocket)
-                        delay(80)
-                    }
-                    while (currentCoroutineContext().isActive) {
+                    fun announce() {
                         try {
-                            val keepAliveDelay = if (_stats.subscriptionCount.value > 0) 3000L else 6000L
-                            delay(keepAliveDelay)
-                            announceConnect(device, 1, keepAliveSocket)
-                        } catch (_: Exception) {
-                            break
+                            announceConnect(device, keepAliveSocket)
+                        } catch (_: java.io.IOException) {
+                            // The next announcement retries after a Wi-Fi interruption.
+                        }
+                    }
+                    settingsFlow.distinctUntilChanged { old, new ->
+                        old.codec == new.codec && (new.codec != AudioCodec.Opus ||
+                            old.opusBitrateKbps == new.opusBitrateKbps)
+                    }.collectLatest {
+                        // Initial negotiation and codec changes use the same
+                        // endpoint. Cancelling the session also stops its retries.
+                        repeat(2) {
+                            announce()
+                            delay(80)
+                        }
+                        while (currentCoroutineContext().isActive) {
+                            announce()
+                            delay(if (_stats.subscriptionCount.value > 0) 3000L else 6000L)
                         }
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: java.io.IOException) {
+                Log.w("SoundMirror", "control socket failed", e)
+            }
         }
 
-        // Clock-driven playout. The receive job fills [queue]; this loop drains it at
-        // real-time pace (paced by WRITE_BLOCKING) regardless of when packets arrive.
-        // That's what makes the jitter buffer actually protect against gaps: when the
-        // network stalls (e.g. a periodic Wi-Fi background scan leaves the channel for
-        // 1-3s every few minutes) we keep playing buffered audio instead of underrunning.
-        var prevDeepMode = deepBufferMode()
-        // For non-Opus loss concealment: retain the last decoded buffer until the next
-        // packet is decoded, so a missing packet can fade it out without a copy.
-        var prevBuffer: ShortArray? = null
-        var prevSamples = 0
-        var fadeInNext = false
-        var recoveringFromGap = false
-        fun rebufferAfterNetworkGap(deepMode: Boolean) {
-            latencyMeter.reset()
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (networkBufferPolicy.onGap(now, deepMode)) {
-                Log.d("SoundMirrorPerf", "network reserve: +${networkBufferPolicy.extraMs}ms")
+        private suspend fun playAtRate(track: AudioTrack, sampleRate: Int): Int? {
+            var totalFramesWritten = 0L
+            var isBuffering = true
+            val latencyMeter = PlaybackLatencyMeter(sampleRate)
+            val outputTimestamp = AudioTimestamp()
+            var measurementRouteId: Int? = null
+            var measurementRouteLabel = "출력 확인 중"
+            var measurementUnderruns = -1
+            var lastLatencyLogNs = 0L
+            fun refreshOutputRoute(): Int? {
+                val route = runCatching { track.routedDevice }.getOrNull()
+                val label = outputRouteLabel(route?.type)
+                if (route?.id != measurementRouteId || label != measurementRouteLabel) {
+                    measurementRouteId = route?.id
+                    measurementRouteLabel = label
+                    latencyMeter.reset()
+                    // Route identity is live state, not a numeric sampling preference.
+                    // Don't put an old Bluetooth offset beside a new speaker or DAC.
+                    publishForSession(session) {
+                        _stats.value = _stats.value.copy(outputRouteLabel = label,
+                            deviceExtraMs = null, latencyLabel = "")
+                    }
+                }
+                return route?.id
             }
-            lastUnstableMs = now
-            // Output has drained. The sender may have registered this receiver
-            // again and restarted its sequence at zero. Anchor to the first
-            // packet in the new prebuffer instead of discarding it as late.
-            expectedSeq = null
-            prevBuffer = null
-            prevSamples = 0
-            fadeInNext = false
-            recoveringFromGap = true
-            isBuffering = true
-            resumeTrackAfterWrite = false
-            try { track.pause() } catch (_: Exception) {}
-        }
-        try {
+            var lastStatsSampleMs = 0L
+            var lastAudioLevelUpdateMs = 0L
+            var lastMaintenanceMs = 0L
+            var lastTrimMs = 0L
+            // Set after the initial jitter prebuffer is ready. AudioTrack can report a
+            // startup underrun before the first write; that is not evidence to grow.
+            var lastUnderrunCount = -1
+            // Prime one decoded packet into AudioTrack before play/resume. Starting an
+            // empty track creates an artificial underrun that would make the adaptive
+            // low-latency buffer grow even on an otherwise healthy connection.
+            var resumeTrackAfterWrite = false
+            // getMinBufferSize() sizes the allocation. The live write limit can be
+            // smaller, even when a Bluetooth route advertises a large allocation.
+            val targetBufferMs = if (lowLatency) LOW_LATENCY_OUTPUT_BUFFER_MS else NORMAL_OUTPUT_BUFFER_MS
+            val targetBufferFrames = (sampleRate * targetBufferMs / 1000).coerceAtLeast(1)
+            var trackBufferCapacity = track.bufferCapacityInFrames.coerceAtLeast(1)
+            fun applyOutputBufferTarget(): Int {
+                val requested = targetBufferFrames.coerceAtMost(trackBufferCapacity)
+                val applied = runCatching { track.setBufferSizeInFrames(requested) }
+                    .getOrNull()?.takeIf { it > 0 } ?: track.bufferSizeInFrames
+                Log.d("SoundMirrorPerf", "AudioTrack buffer=$applied/$trackBufferCapacity frames (target=${targetBufferMs}ms)")
+                return applied
+            }
+            var activeTrackBufferFrames = applyOutputBufferTarget()
+            var bufferFloorFrames = activeTrackBufferFrames
+            var bufferRouteId: Int? = null
+            var lastBufferChangeMs = android.os.SystemClock.elapsedRealtime()
+            var lastUnstableMs = lastBufferChangeMs
+            var shrinkPreviousFrames = 0
+            var excessDelaySinceMs = 0L
+            // Clock-driven playout. The receive job feeds the channel; this loop drains it at
+            // real-time pace (paced by WRITE_BLOCKING) regardless of when packets arrive.
+            // That's what makes the jitter buffer actually protect against gaps: when the
+            // network stalls (e.g. a periodic Wi-Fi background scan leaves the channel for
+            // 1-3s every few minutes) we keep playing buffered audio instead of underrunning.
+            var prevDeepMode = deepBufferMode()
+            // For non-Opus loss concealment: retain the last decoded buffer until the next
+            // packet is decoded, so a missing packet can fade it out without a copy.
+            var prevBuffer: ShortArray? = null
+            var prevSamples = 0
+            var fadeInNext = false
+            var recoveringFromGap = false
+            fun rebufferAfterNetworkGap(deepMode: Boolean) {
+                latencyMeter.reset()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (networkBufferPolicy.onGap(now, deepMode)) {
+                    Log.d("SoundMirrorPerf", "network reserve: +${networkBufferPolicy.extraMs}ms")
+                }
+                lastUnstableMs = now
+                // Output has drained. The sender may have registered this receiver
+                // again and restarted its sequence at zero. Anchor to the first
+                // packet in the new prebuffer instead of discarding it as late.
+                expectedSeq = null
+                prevBuffer = null
+                prevSamples = 0
+                fadeInNext = false
+                recoveringFromGap = true
+                isBuffering = true
+                resumeTrackAfterWrite = false
+                try { track.pause() } catch (_: Exception) {}
+            }
             while (currentCoroutineContext().isActive) {
                 // 1) Drain everything that has arrived (non-blocking) into the queue,
                 //    updating arrival-based jitter/bitrate stats as we go.
@@ -933,7 +943,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     0L
                 }
                 if (recoveringFromGap && !deepMode && deliveryStallMs > 0L) {
-                    val outputMs = activeTrackBufferFrames * 1000L / device.sampleRate
+                    val outputMs = activeTrackBufferFrames * 1000L / sampleRate
                     val usualPrebufferMs = settings.prebufferPackets * nominalPacketMs.toLong()
                     if (networkBufferPolicy.onDeliveryStall(
                             android.os.SystemClock.elapsedRealtime(), deliveryStallMs,
@@ -970,7 +980,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     val head = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
                     val bufferedFrames = (totalFramesWritten - head).coerceAtLeast(0L)
                     val freeFrames = (activeTrackBufferFrames.toLong() - bufferedFrames).coerceAtLeast(0L)
-                    freeFrames * 1_000_000_000L / device.sampleRate.coerceAtLeast(1)
+                    freeFrames * 1_000_000_000L / sampleRate
                 }.getOrDefault(0L) else 0L
                 val trimTargetNs = prebufferNs + refillNs
                 if (queue.exceedsNs(baseMaxQueueNs + refillNs)) {
@@ -1009,7 +1019,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     queue.peek()?.let { it.seq > missingSeq } == true) {
                     val waitMs = runCatching {
                         val head = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
-                        PacketBufferTiming.reorderWaitMs(totalFramesWritten - head, device.sampleRate)
+                        PacketBufferTiming.reorderWaitMs(totalFramesWritten - head, sampleRate)
                     }.getOrDefault(0L)
                     if (waitMs > 0L) {
                         val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
@@ -1043,13 +1053,15 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     val bufferedMs = runCatching {
                         val head = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
                         (totalFramesWritten - head).coerceAtLeast(0L) * 1000L /
-                            device.sampleRate.coerceAtLeast(1)
+                            sampleRate
                     }.getOrDefault(0L)
                     // Small margin tolerates coarse playback-head updates without
                     // rebuffering for an ordinary one-packet scheduling delay.
                     val waitMs = (bufferedMs + 10L).coerceIn(10L, 150L)
                     val underrunsBeforeWait = runCatching { track.underrunCount }.getOrDefault(0)
-                    val p = withTimeoutOrNull(waitMs) { packetChannel.receiveCatching().getOrNull() }
+                    val arrival = withTimeoutOrNull(waitMs) { packetChannel.receiveCatching() }
+                    if (arrival?.isClosed == true) break
+                    val p = arrival?.getOrNull()
                     if (p != null) {
                         queue.add(p)
                         if (runCatching { track.underrunCount }.getOrDefault(underrunsBeforeWait) >
@@ -1089,17 +1101,25 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     recyclePacket(playPacket)
                     continue
                 }
-                if (expected != null && playPacket.seq > expected) {
-                    lost += playPacket.seq - expected
-                    missingPackets += playPacket.seq - expected
+                val missing = if (expected == null) 0L else playPacket.seq - expected
+                lost += missing
+                missingPackets += missing
+                if (playPacket.sampleRate != sampleRate) {
+                    // Keep this packet at the head of the new track. Older packets
+                    // arriving during its prebuffer must not switch us back again.
+                    expectedSeq = playPacket.seq
+                    lastPlayedSendNs = playPacket.sendTimeNs
+                    queue.add(playPacket)
+                    return playPacket.sampleRate
+                }
+                if (missing > 0L) {
                     val previous = prevBuffer
                     // A rebuffered gap has already elapsed in real time. Inserting
                     // replacement audio now would replay that gap and add latency.
                     // Keep concealment only for short losses during active playout.
                     if (!resumeTrackAfterWrite && playPacket.codec == WireCodec.Opus) {
                         // Opus has real packet-loss concealment — let it synthesise the gap.
-                        val missing = (playPacket.seq - expected).coerceAtMost(5).toInt()
-                        val plcSamples = concealOpus(playPacket.frames, missing, track)
+                        val plcSamples = concealOpus(playPacket.frames, missing.coerceAtMost(5).toInt(), track)
                         totalFramesWritten += plcSamples / 2
                     } else if (!resumeTrackAfterWrite && prevSamples > 0 && previous != null) {
                         // PCM and FLAC have no PLC. Fade the retained previous frame
@@ -1121,7 +1141,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                 expectedSeq = playPacket.seq + 1
                 lastPlayedSendNs = playPacket.sendTimeNs
                 received += 1
-                val decoded = decodePacket(playPacket, device.sampleRate)
+                val decoded = decodePacket(playPacket)
                 val samples = decodedSampleCount
                 var decodedRms = -1f
                 val packetTimeMs = System.currentTimeMillis()
@@ -1138,7 +1158,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                             packetTimeMs - lastAudioLevelUpdateMs >= AUDIO_LEVEL_UPDATE_INTERVAL_MS
                         ) {
                             lastAudioLevelUpdateMs = packetTimeMs
-                            _audioLevel.value = decodedRms
+                            publishForSession(session) { _audioLevel.value = decodedRms }
                         }
                         // A deliberately discarded silent packet must not become the
                         // source for later non-Opus loss concealment. In particular,
@@ -1189,7 +1209,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                 ) {
                     lastAudioLevelUpdateMs = now
                     if (decodedRms < 0f) decodedRms = pcmAmplitude(decoded, samples)
-                    _audioLevel.value = decodedRms
+                    publishForSession(session) { _audioLevel.value = decodedRms }
                 }
 
                 // Playback maintenance is operational audio logic, not UI state. Keep
@@ -1261,7 +1281,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                         maintenanceNow - lastBufferChangeMs >= 15000
                     ) {
                         val previousFrames = activeTrackBufferFrames
-                        val requested = (previousFrames - (device.sampleRate / 100).coerceAtLeast(1))
+                        val requested = (previousFrames - (sampleRate / 100).coerceAtLeast(1))
                             .coerceAtLeast(bufferFloorFrames)
                         val applied = runCatching { track.setBufferSizeInFrames(requested) }
                             .getOrDefault(previousFrames)
@@ -1276,7 +1296,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     val maintenanceTrackDelayMs = try {
                         val head = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
                         val written = totalFramesWritten - head
-                        if (written > 0) (written * 1000.0 / device.sampleRate.coerceAtLeast(1)) else 0.0
+                        if (written > 0) (written * 1000.0 / sampleRate) else 0.0
                     } catch (_: Exception) {
                         0.0
                     }
@@ -1295,7 +1315,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                     // Some Bluetooth devices legitimately require >100 ms of output
                     // buffering. Only flush persistent delay beyond the active size.
                     val trimThresholdMs = maxOf(100.0,
-                        activeTrackBufferFrames * 1000.0 / device.sampleRate.coerceAtLeast(1) + 20.0)
+                        activeTrackBufferFrames * 1000.0 / sampleRate + 20.0)
                     if (!deepMode && maintenanceTrackDelayMs > trimThresholdMs) {
                         if (excessDelaySinceMs == 0L) excessDelaySinceMs = maintenanceNow
                     } else {
@@ -1396,7 +1416,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                         }
                         val lossRate = if (received + lost == 0L) 0f else lost.toFloat() / (received + lost).toFloat()
 
-                        _stats.value = StreamStats(
+                        val sample = StreamStats(
                             connected = true,
                             deviceName = device.name,
                             deviceIp = device.ip,
@@ -1410,20 +1430,12 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                             deviceExtraMs = deviceExtraMs,
                             outputRouteLabel = measurementRouteLabel,
                         )
+                        publishForSession(session) { _stats.value = sample }
                     }
                 }
                 recyclePacket(playPacket)
             }
-        } finally {
-            // Cancel first so a racing receiver cannot refill the channel after
-            // cleanup. Buffered packets return via onUndeliveredElement.
-            packetChannel.cancel()
-            receiveJob.cancel()
-            keepAliveJob.cancel()
-            pingJob.cancel()
-            while (queue.isNotEmpty()) {
-                recyclePacket(queue.poll())
-            }
+            return null
         }
     }
 
@@ -1457,6 +1469,7 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
         val sendTimeNs = beLong(data, cursor)
         if (channels != 2 || frames <= 0 || sampleRate !in 8_000..192_000) return null
         if (payloadSize <= 0 || payloadSize > length - headerSize) return null
+        if (codec == WireCodec.Pcm16 && payloadSize != frames * channels * 2) return null
         return obtainAudioPacket(
             seq, codec, sampleRate, channels, frames, sendTimeNs,
             data, headerSize, payloadSize, recvNs
@@ -1497,8 +1510,8 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
         return sampleCount
     }
 
-    private fun decodePacket(packet: AudioPacket, deviceSampleRate: Int): ShortArray {
-        var decoded = when (packet.codec) {
+    private fun decodePacket(packet: AudioPacket): ShortArray {
+        return when (packet.codec) {
             WireCodec.Pcm16 -> {
                 decodedSampleCount = fillReusableShorts(packet.payload, packet.payloadSize)
                 reusableShorts
@@ -1516,30 +1529,6 @@ class AudioStreamClient(private val context: Context, private val scope: Corouti
                 flacOut
             }
         }
-        if (packet.sampleRate > 0 && packet.sampleRate < deviceSampleRate) {
-            val scale = deviceSampleRate / packet.sampleRate
-            if (scale == 2) {
-                val channels = packet.channels.coerceAtLeast(1)
-                val needed = decodedSampleCount * 2
-                if (upsampleShorts.size < needed) {
-                    upsampleShorts = ShortArray(maxOf(needed, upsampleShorts.size * 2))
-                }
-                val upsampled = upsampleShorts
-                var src = 0
-                var dst = 0
-                while (src + channels <= decodedSampleCount) {
-                    repeat(2) {
-                        for (channel in 0 until channels) {
-                            upsampled[dst++] = decoded[src + channel]
-                        }
-                    }
-                    src += channels
-                }
-                decodedSampleCount = dst
-                decoded = upsampled
-            }
-        }
-        return decoded
     }
 
     private fun decodeOpus(packet: AudioPacket): Int {
